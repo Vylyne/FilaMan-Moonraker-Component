@@ -72,7 +72,6 @@ local_cache
 .agents
 .agent
 skills-lock.json
-Agents.md
 Claude.md
 
 # Installed plugins (only spoolman_import ships as default)

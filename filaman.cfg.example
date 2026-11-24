@@ -12,6 +12,12 @@
 
 #server: http://192.168.x.x:8000
 
+### Native Spoolman clients require FilaMan's Spoolman API plugin.
+### Configure only [filaman], without a separate [spoolman] section.
+### Defaults to <server base URL>/spoolman; override for a different public mount.
+### This URL must also be reachable from browsers/screens for backend WebSockets.
+#spoolman_server: https://filaman.example.com/spoolman
+
 ### ---------------------------------------------------------
 
 ### ---------------------------------------------------------

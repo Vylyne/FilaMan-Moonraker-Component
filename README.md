@@ -4,15 +4,91 @@
 
 Native Moonraker component for FilaMan.
 
+## Contents
+
+- [Features](#features)
+- [TODO](#todo)
+- [Native Spoolman clients](#native-spoolman-clients)
+- [Installing on the Snapmaker U1](#installing-on-the-snapmaker-u1)
+- [Configuration](#configuration)
+- [Endpoints](#endpoints)
+- [Remote methods](#remote-methods)
+
 ## Features
 
-- Tracks active spool via Moonraker endpoint and remote method
-- Collects extrusion length from Klipper toolhead updates
-- Converts length (mm) to weight (g) using spool filament metadata
-- Reports usage to native FilaMan endpoint `/api/v1/spools/{id}/consumptions`
-- Uses PLA fallback density (`1.24 g/cm3`) when filament density is missing
-- Watches Klipper filament sensors and releases the spool when a toolhead runs empty
-- Spoolman-compatible aliases for endpoints/events/remote method are always enabled
+- [x] Tracks active and per-extruder spools via Moonraker endpoints and remote methods
+- [x] Collects extrusion length from Klipper toolhead updates
+- [x] Converts length (mm) to weight (g) using spool filament metadata
+- [x] Reports usage once to native FilaMan endpoint `/api/v1/spools/{id}/consumptions`
+- [x] Uses PLA fallback density (`1.24 g/cm3`) when filament density is missing
+- [x] Watches Klipper filament sensors and releases the spool when a toolhead runs empty
+- [x] Exposes Spoolman endpoints, notifications, discovery, and history for native clients
+- [x] Preserves FilaMan HTTP API access and Moonraker WebSocket notifications
+
+## TODO
+
+- [ ] Verify panel rendering and interaction in installed Mainsail and HelixScreen clients
+- [ ] Exercise Snapmaker U1 printer synchronization on hardware after compatibility changes
+- [ ] Recheck compatibility filament deletion after the backend plugin's HTTP 500 is fixed
+- [ ] Resolve intermittent missing events on the backend's direct WebSocket channels
+
+## Native Spoolman clients
+
+The user tested Fluidd on Elpis on November 24, 2026 and reported that it looks
+good. Mainsail and HelixScreen panel interaction remains unverified.
+
+Stock Mainsail, Fluidd, HelixScreen, and other Spoolman-aware Moonraker clients can
+use the Spoolman integration provided by `[filaman]`. Enable FilaMan's
+[Spoolman API plugin](https://github.com/Fire-Devils/filaman-spoolmanapi-plugin)
+on the FilaMan server. Configure **only `[filaman]`** in Moonraker; a separate
+`[spoolman]` section is rejected to prevent competing integrations.
+
+The component advertises `spoolman` in `/server/info` and publishes a virtual
+`config.spoolman.server` in `/server/config`. By default that URL is the FilaMan
+base URL plus `/spoolman`. Its proxy forwards Spoolman requests to
+`<that URL>/api/v1/`, including queries, CRUD requests, and proxy v1/v2 responses.
+It preserves upstream errors instead of falling back to incompatible native data.
+Operations not implemented by the server plugin retain its HTTP error, including
+501 for extra-field definition writes and backups; this component does not add
+those backend features.
+
+Clients that open a direct backend WebSocket connect to the FilaMan plugin's
+`/spoolman/api/v1/` channels. The published URL must therefore be reachable from
+the client devices as well as Moonraker. HTTPS browser sessions need an HTTPS
+backend with WebSocket forwarding. The plugin's IP allowlist must permit both
+Moonraker and clients that connect directly. The FilaMan API key stays on
+Moonraker; it is not sent to the Spoolman compatibility API.
+
+FilaMan-to-Moonraker requests continue to use `/server/filaman/*` and Moonraker's
+WebSocket JSON-RPC API. Assignments and consumption tracking are shared with the
+Spoolman endpoints. Ordinary Spoolman assignment requests target the active
+extruder; FilaMan's explicit `extruder` parameter remains available. Frontend
+multi-tool assignments stored independently in a frontend database are not
+automatically imported as FilaMan extruder assignments.
+
+`GET /server/filaman/status` exposes `filaman_connected` and `spoolman_connected`
+separately. If native FilaMan access works but its compatibility API is missing or
+blocked, native tracking continues and `spoolman_error` explains the failure.
+Assigned spools are checked for deletion during the HTTP availability poll
+(normally every 30 seconds).
+
+The native active-spool notification remains `notify_active_spool_set`.
+FilaMan also exposes `notify_filaman_active_spool_set`; this avoids emitting the
+same native notification twice for a single assignment. Explicit JSON `null`
+and an omitted `spool_id` both clear the assignment.
+
+Run local checks with `py -3.14 -m unittest discover -s tests -v`. For live
+protocol checks, run `scripts/smoke_test.py` on the Moonraker host using its
+Python environment and `--origin https://<frontend-host>`. Adding `--write-test`
+creates temporary inventory and tests assignments, consumption, notifications,
+and deletion; it restores the active spool and cleans up the temporary records.
+It sends no G-code. Some backend plugin versions return HTTP 500 for filament
+deletion; the script reports that limitation and uses native FilaMan deletion
+to clean up only its own temporary records.
+Live checks have also observed missing backend WebSocket events despite successful
+connections. The smoke test reports those as failures and still cleans up its
+records. Direct backend event delivery needs separate investigation; protocol
+checks do not substitute for testing the installed frontend panels.
 
 ## Installing on the Snapmaker U1
 
@@ -65,12 +141,11 @@ Then add the `[filaman]` section to `moonraker.conf` (see
 [Configuration](#configuration)) and restart Moonraker. Whether the component loaded is
 reported in `moonraker.log` and by `GET /server/filaman/status`.
 
-### 4. Optional: FilaMan card in the printer's frontend
+### 4. Choose a frontend
 
-The component works fine without any web UI. To also see the FilaMan card in the printer's
-fluidd and assign spools there, you additionally need the modified fluidd carrying the
-FilaMan module: [ManuelW77/fluidd](https://github.com/ManuelW77/fluidd). The U1's stock
-fluidd keeps working without this swap, it just does not show the card.
+Use the native Spoolman panel in a frontend that supports it; no FilaMan frontend
+fork is required. The separate FilaMan card in
+[ManuelW77/fluidd](https://github.com/ManuelW77/fluidd) remains optional.
 
 ## Configuration
 
@@ -88,6 +163,9 @@ default_diameter_mm: 1.75
 ### Options
 
 - `server` (required): Base URL of your FilaMan instance
+- `spoolman_server` (optional): Public base URL of FilaMan's Spoolman API plugin;
+  defaults to `<FilaMan base URL>/spoolman`. Set this when the compatibility API
+  uses a different reverse-proxy mount. Use the base URL, without `/api/v1`.
 - `api_key` (recommended): FilaMan API key token (`uak.<id>.<secret>`), see
   [Where to get the API key](#where-to-get-the-api-key)
 - `sync_rate` (optional): Report interval in seconds, default `5`
@@ -139,7 +217,7 @@ server: http://192.168.1.50:8000
 api_key: uak.1.xxxxxxxxxxxxxxxxxxxxx
 ```
 
-Only these two options are expanded, and only when the value actually references a
+`server`, `api_key`, and `spoolman_server` are expanded only when the value references a
 template — a plain key containing a literal `{` is passed through untouched. A
 placeholder pointing at a missing entry aborts startup with a config error naming the
 option, instead of silently leaving the printer disconnected.
@@ -263,13 +341,15 @@ last seen state array is exposed as `filament_detect_state` by
 Primary endpoints:
 
 - `GET|POST /server/filaman/spool_id`
+- `GET /server/filaman/spool_ids`
 - `GET /server/filaman/status`
 - `POST /server/filaman/proxy`
 - `POST /server/filaman/repush`
 
-Additional Spoolman aliases are always available:
+Spoolman-compatible endpoints are always registered:
 
 - `GET|POST /server/spoolman/spool_id`
+- `GET /server/spoolman/spool_ids`
 - `GET /server/spoolman/status`
 - `POST /server/spoolman/proxy`
 - `POST /server/spoolman/repush`

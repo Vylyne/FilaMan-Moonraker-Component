@@ -67,13 +67,21 @@ Anschließend den `[filaman]`-Abschnitt in die `moonraker.conf` eintragen (siehe
 [Konfiguration](#konfiguration)) und Moonraker neu starten. Ob die Komponente geladen
 wurde, steht in der `moonraker.log` und in `GET /server/filaman/status`.
 
-### 4. Optional: FilaMan-Karte im Drucker-Frontend
+### 4. Frontend auswählen
 
-Die Komponente arbeitet vollständig ohne Weboberfläche. Wer die FilaMan-Karte auch im
-fluidd des Druckers sehen und Spulen dort zuweisen möchte, braucht zusätzlich das
-modifizierte fluidd mit dem FilaMan-Modul:
-[ManuelW77/fluidd](https://github.com/ManuelW77/fluidd). Das Standard-fluidd des U1 bleibt
-ohne diesen Austausch funktionsfähig, zeigt die Karte aber nicht an.
+Die nativen Spoolman-Panels von Mainsail, Fluidd und HelixScreen können die
+Integration verwenden. Dafür muss das
+[Spoolman-API-Plugin](https://github.com/Fire-Devils/filaman-spoolmanapi-plugin)
+auf dem FilaMan-Server aktiviert sein. In Moonraker nur `[filaman]` konfigurieren;
+ein zusätzlicher `[spoolman]`-Abschnitt wird abgelehnt. Die eigene FilaMan-Karte in
+[ManuelW77/fluidd](https://github.com/ManuelW77/fluidd) bleibt optional.
+
+Der öffentliche Kompatibilitäts-Endpunkt ist standardmäßig
+`<FilaMan-Basis-URL>/spoolman`. Clients müssen diese URL für direkte WebSocket-
+Verbindungen erreichen können; die IP-Freigabe des Plugins muss auch diese
+Clients zulassen. Der API-Schlüssel wird nur für die native FilaMan-API verwendet.
+Weitere Details und Grenzen stehen in der
+[englischen Dokumentation](README.md#native-spoolman-clients).
 
 ## Konfiguration
 
@@ -91,6 +99,8 @@ default_diameter_mm: 1.75
 ### Optionen
 
 - `server` (erforderlich): Basis-URL deiner FilaMan-Instanz
+- `spoolman_server` (optional): Öffentliche Basis-URL des Spoolman-API-Plugins,
+  standardmäßig `<FilaMan-Basis-URL>/spoolman`, ohne `/api/v1`
 - `api_key` (empfohlen): FilaMan-API-Schlüssel (`uak.<id>.<secret>`), siehe
   [Woher der API-Schlüssel kommt](#woher-der-api-schlüssel-kommt)
 - `sync_rate` (optional): Melde-Intervall in Sekunden, Standard `5`
@@ -144,7 +154,7 @@ server: http://192.168.1.50:8000
 api_key: uak.1.xxxxxxxxxxxxxxxxxxxxx
 ```
 
-Nur diese beiden Optionen werden aufgelöst, und auch nur dann, wenn der Wert tatsächlich
+`server`, `api_key` und `spoolman_server` werden nur aufgelöst, wenn der Wert tatsächlich
 auf ein Template verweist — ein Klartext-Schlüssel mit einer geschweiften Klammer darin
 bleibt unverändert. Zeigt ein Platzhalter ins Leere, bricht der Start mit einem
 Konfigurationsfehler ab, der die Option benennt, statt den Drucker still auf

@@ -12,7 +12,7 @@ import logging
 import math
 import re
 from datetime import datetime, timezone
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse, urlsplit
 
 from ..common import HistoryFieldData, RequestType
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union, cast
@@ -71,7 +71,13 @@ class FilaManManager:
         self.server = config.get_server()
         self.eventloop = self.server.get_event_loop()
 
+        if config.has_section("spoolman"):
+            raise config.error(
+                "Configure only [filaman]; it provides the Spoolman integration. "
+                "Remove the [spoolman] section to avoid duplicate usage reporting."
+            )
         self._get_filaman_urls(config)
+        self._get_spoolman_urls(config)
         self.api_key: Optional[str] = self._get_templated_option(config, "api_key")
         self.sync_rate_seconds = config.getint("sync_rate", default=5, minval=1)
         self.reconnect_delay: float = 2.0
@@ -122,6 +128,8 @@ class FilaManManager:
         self.is_closing: bool = False
 
         self.api_connected: bool = False
+        self.spoolman_connected: bool = False
+        self._spoolman_error: Optional[str] = None
         self.spool_id: Optional[int] = None
         self.extruder_spools: Dict[str, Optional[int]] = {}
         self._highest_epos: float = 0.0
@@ -161,6 +169,11 @@ class FilaManManager:
         )
         history: History = self.server.lookup_component("history")
         history.register_auxiliary_field(self.spool_history)
+        self.spoolman_history = HistoryFieldData(
+            "spool_ids", "spoolman", "Spool IDs used", "collect",
+            reset_callback=self._on_history_reset,
+        )
+        history.register_auxiliary_field(self.spoolman_history)
 
         self.klippy_apis: APIComp = self.server.lookup_component("klippy_apis")
         self.http_client: HttpClient = self.server.lookup_component("http_client")
@@ -189,13 +202,11 @@ class FilaManManager:
         # are not enough, so register this component under the "spoolman"
         # alias as well. component_init()/close() are guarded against the
         # resulting double lifecycle calls.
-        try:
-            self.server.register_component("spoolman", self)
-        except Exception:
-            logging.info(
-                "FilaMan: 'spoolman' component already registered, "
-                "skipping registry alias"
-            )
+        self.server.register_component("spoolman", self)
+        # Native clients read server.config.config.spoolman.server to construct
+        # backend WebSocket and spool-manager URLs. Publishing an alias in the
+        # parsed config does not add/load a second configuration section.
+        config.parsed["spoolman"] = {"server": self.spoolman_server_url}
 
     def _get_float_option(
         self,
@@ -252,7 +263,8 @@ class FilaManManager:
         if not re.match(r"(?i)^https?://", orig_url):
             orig_url = f"http://{orig_url}"
         parsed = urlparse(orig_url)
-        if not parsed.scheme or not parsed.netloc:
+        if (parsed.scheme not in {"http", "https"} or not parsed.netloc
+                or parsed.username or parsed.password or parsed.query or parsed.fragment):
             raise config.error(
                 f"Section [filaman], Option server: {orig_url}: Invalid URL format"
             )
@@ -269,23 +281,41 @@ class FilaManManager:
         else:
             api_path = "/api/v1"
 
+        if server_path.endswith("/api/v1"):
+            server_path = server_path[:-len("/api/v1")]
+        elif server_path.endswith("/api"):
+            server_path = server_path[:-len("/api")]
         self.server_url = f"{base}{server_path}"
         self.api_url = f"{base}{api_path}"
         # Logged so a misconfigured server option is visible without guessing,
         # e.g. when an unresolved secret leaves a placeholder in the host name.
         logging.info(f"FilaMan API URL: {self.api_url}")
 
+    def _get_spoolman_urls(self, config: ConfigHelper) -> None:
+        value = self._get_templated_option(
+            config, "spoolman_server", f"{self.server_url}/spoolman"
+        )
+        assert value is not None
+        if not re.match(r"(?i)^https?://", value):
+            value = f"http://{value}"
+        parsed = urlsplit(value)
+        if (parsed.scheme not in {"http", "https"} or not parsed.netloc
+                or parsed.username or parsed.password or parsed.query or parsed.fragment):
+            raise config.error("Section [filaman], Option spoolman_server: Invalid URL")
+        self.spoolman_server_url = value.rstrip("/")
+        self.spoolman_api_url = f"{self.spoolman_server_url}/api"
+
     def _register_notifications(self) -> None:
-        self._register_notification_safe("filaman:active_spool_set")
+        self._register_notification_safe("filaman:active_spool_set", "filaman_active_spool_set")
         self._register_notification_safe("filaman:extruder_spools_changed")
         self._register_notification_safe("filaman:filaman_status_changed")
         self._register_notification_safe("filaman:filament_presence_changed")
         self._register_notification_safe("spoolman:active_spool_set")
         self._register_notification_safe("spoolman:spoolman_status_changed")
 
-    def _register_notification_safe(self, event_name: str) -> None:
+    def _register_notification_safe(self, event_name: str, notify_name: Optional[str] = None) -> None:
         with contextlib.suppress(Exception):
-            self.server.register_notification(event_name)
+            self.server.register_notification(event_name, notify_name)
 
     def _register_listeners(self) -> None:
         self.server.register_event_handler("server:klippy_ready", self._handle_klippy_ready)
@@ -307,7 +337,8 @@ class FilaManManager:
             self.server.register_endpoint(
                 f"{prefix}/proxy",
                 RequestType.POST,
-                self._proxy_filaman_request,
+                self._proxy_spoolman_request if prefix == "/server/spoolman"
+                else self._proxy_filaman_request,
             )
             self.server.register_endpoint(
                 f"{prefix}/status",
@@ -383,11 +414,40 @@ class FilaManManager:
             return
 
         self._mark_success()
+        response = await self._request(
+            "GET", f"{self.spoolman_api_url}/v1/health",
+            connect_timeout=2.0, request_timeout=4.0, authenticated=False,
+        )
+        if response.has_error():
+            self._spoolman_error = (
+                "FilaMan Spoolman API unavailable. Enable the Spoolman API plugin "
+                "and check its IP allowlist and spoolman_server URL. "
+                + self._get_response_error(response)
+            )
+            self._set_spoolman_connected(False)
+        else:
+            self._spoolman_error = None
+            self._set_spoolman_connected(True)
+        # FilaMan is intentionally accessed over HTTP. Poll deletions as well
+        # so a spool removed through another client cannot remain assigned.
+        if self.spool_check_task is None or self.spool_check_task.done():
+            self.spool_check_task = self.eventloop.create_task(self._check_spool_deleted())
 
     def _set_connected(self, value: bool) -> None:
         if self.api_connected == value:
             return
         self.api_connected = value
+        if not value:
+            self._set_spoolman_connected(False)
+        self._send_status_notification()
+
+    def _set_spoolman_connected(self, value: bool) -> None:
+        if self.spoolman_connected == value:
+            return
+        self.spoolman_connected = value
+        self.server.send_event(
+            "spoolman:spoolman_status_changed", {"spoolman_connected": value}
+        )
         self._send_status_notification()
 
     def connected(self) -> bool:
@@ -489,6 +549,8 @@ class FilaManManager:
                 new_spool_id = self.extruder_spools.get(extr)
                 if new_spool_id != self.spool_id:
                     self.spool_id = new_spool_id
+                    self.spool_history.tracker.update(new_spool_id)
+                    self.spoolman_history.tracker.update(new_spool_id)
                     self.database.insert_item(DB_NAMESPACE, ACTIVE_SPOOL_KEY, new_spool_id)
                     self.database.insert_item(
                         DB_NAMESPACE, LEGACY_ACTIVE_SPOOL_KEY, new_spool_id
@@ -839,9 +901,10 @@ class FilaManManager:
         body: Optional[Union[bytes, str, List[Any], Dict[str, Any]]] = None,
         connect_timeout: float = 5.0,
         request_timeout: float = 10.0,
+        authenticated: bool = True,
     ) -> HttpResponse:
         headers: Dict[str, str] = {}
-        if self.api_key:
+        if authenticated and self.api_key:
             headers["Authorization"] = f"ApiKey {self.api_key}"
         return await self.http_client.request(
             method=method,
@@ -878,6 +941,7 @@ class FilaManManager:
 
         if extruder == self._current_extruder:
             self.spool_history.tracker.update(spool_id)
+            self.spoolman_history.tracker.update(spool_id)
             self.spool_id = spool_id
             self._highest_epos = self._last_epos
             self.database.insert_item(DB_NAMESPACE, ACTIVE_SPOOL_KEY, spool_id)
@@ -919,6 +983,8 @@ class FilaManManager:
         backend is regularly not answering yet, and swallowing that failure
         leaves the printer channel empty until the next manual assignment.
         """
+        if not self._has_filament_detect:
+            return
         channel = self._extruder_to_channel(extruder)
         port = self.server.get_host_info()["port"]
         url = f"http://localhost:{port}/printer/filament_detect/set"
@@ -1025,21 +1091,36 @@ class FilaManManager:
 
     async def _check_spool_deleted(self) -> None:
         try:
-            if self.spool_id is not None:
+            assignments = dict(self.extruder_spools)
+            for spool_id in {sid for sid in assignments.values() if sid is not None}:
+                use_compat = self.spoolman_connected
+                url = (f"{self.spoolman_api_url}/v1/spool/{spool_id}" if use_compat
+                       else f"{self.api_url}/spools/{spool_id}")
                 response = await self._request(
                     method="GET",
-                    url=f"{self.api_url}/spools/{self.spool_id}",
+                    url=url,
                     connect_timeout=2.0,
                     request_timeout=4.0,
+                    authenticated=not use_compat,
                 )
-                if response.status_code == 404:
-                    logging.info(f"Spool ID {self.spool_id} not found, setting to None")
-                    self.pending_reports.pop(self.spool_id, None)
-                    self.set_active_spool(None)
+                archived = False
+                if use_compat and not response.has_error():
+                    with contextlib.suppress(Exception):
+                        archived = response.json().get("archived") is True
+                if response.status_code == 404 or archived:
+                    logging.info(f"Spool ID {spool_id} removed or archived, clearing assignments")
+                    self.pending_reports.pop(spool_id, None)
+                    for extruder, assigned_id in assignments.items():
+                        if (assigned_id == spool_id
+                                and self.extruder_spools.get(extruder) == spool_id):
+                            self.set_extruder_spool(extruder, None)
                 elif response.has_error():
                     err_msg = self._get_response_error(response)
-                    self._set_last_error(f"Attempt to check spool status failed: {err_msg}")
-                else:
+                    if use_compat:
+                        self._spoolman_error = f"Attempt to check spool status failed: {err_msg}"
+                    else:
+                        self._set_last_error(f"Attempt to check spool status failed: {err_msg}")
+                elif not use_compat:
                     self._mark_success()
         finally:
             current_task = asyncio.current_task()
@@ -1176,7 +1257,9 @@ class FilaManManager:
         extruder = web_request.get_str("extruder", None)
 
         if web_request.get_request_type() == RequestType.POST:
-            spool_id = web_request.get_int("spool_id", None)
+            spool_id = web_request.get("spool_id", None)
+            if spool_id is not None:
+                spool_id = web_request.get_int("spool_id")
             target = extruder if extruder is not None else self._current_extruder
             self.set_extruder_spool(target, spool_id)
 
@@ -1300,7 +1383,7 @@ class FilaManManager:
             attempts.append(
                 (
                     raw_method,
-                    f"{self.server_url}/spoolman/api{path}{query_suffix}",
+                    f"{self.spoolman_api_url}{path}{query_suffix}",
                     raw_body,
                 )
             )
@@ -1312,7 +1395,8 @@ class FilaManManager:
         for idx, (req_method, full_url, req_body) in enumerate(attempts):
             logging.debug(f"Proxying {req_method} request to {full_url}")
             response = await self._request(
-                method=req_method, url=full_url, body=req_body
+                method=req_method, url=full_url, body=req_body,
+                authenticated=not (path.startswith("/v1") and idx == 0),
             )
             if response.status_code != 404 or idx == len(attempts) - 1:
                 break
@@ -1349,6 +1433,73 @@ class FilaManManager:
             "error": None,
         }
 
+    def _spoolman_proxy_path(self, path: str, query: Optional[str]) -> str:
+        parsed = urlsplit(path)
+        decoded = parsed.path
+        for _ in range(3):
+            decoded = unquote(decoded)
+        if (parsed.scheme or parsed.netloc or parsed.fragment
+                or not parsed.path.startswith("/v1/")
+                or "\\" in decoded or any(part in {".", ".."} for part in decoded.split("/"))
+                or any(ord(char) < 32 for char in path + (query or ""))):
+            raise self.server.error("Invalid Spoolman path; expected /v1/<resource>")
+        # HelixScreen includes queries in `path`; Moonraker also accepts a
+        # separate `query` argument. Preserve both without adding a second '?'.
+        queries = [part for part in [parsed.query, (query or "").lstrip("?")] if part]
+        return parsed.path + ("?" + "&".join(queries) if queries else "")
+
+    async def _proxy_spoolman_request(self, web_request: WebRequest) -> Any:
+        method = web_request.get_str("request_method")
+        path = self._spoolman_proxy_path(
+            web_request.get_str("path"), web_request.get_str("query", None)
+        )
+        body = web_request.get("body", None)
+        use_v2_response = web_request.get_boolean("use_v2_response", False)
+        if method not in {"GET", "POST", "PUT", "PATCH", "DELETE"}:
+            raise self.server.error(f"Invalid HTTP method: {method}")
+        if method == "GET" and body is not None:
+            raise self.server.error("GET requests cannot have a body")
+        if not self.spoolman_connected:
+            message = self._spoolman_error or "Spoolman server not available"
+            if not use_v2_response:
+                raise self.server.error(message, 503)
+            return {"response": None, "error": {"status_code": 503, "message": message}}
+
+        # Forward the complete compatibility API, including writes, exactly
+        # once. A 404 is a resource error, not permission to retry the write
+        # against FilaMan's differently shaped native API.
+        response = await self._request(
+            method, f"{self.spoolman_api_url}{path}", body, authenticated=False
+        )
+        deleted_spool = re.fullmatch(r"/v1/spool/(\d+)", urlsplit(path).path)
+        if method == "DELETE" and deleted_spool is not None and not response.has_error():
+            spool_id = int(deleted_spool.group(1))
+            self.pending_reports.pop(spool_id, None)
+            for extruder, assigned_id in list(self.extruder_spools.items()):
+                if assigned_id == spool_id:
+                    self.set_extruder_spool(extruder, None)
+        if not use_v2_response:
+            response.raise_for_status()
+            return response.json()
+        if response.has_error():
+            message = str(response.error or "")
+            with contextlib.suppress(Exception):
+                payload = response.json()
+                detail = payload.get("detail", payload)
+                if isinstance(detail, dict):
+                    message = str(detail.get("message", message))
+                elif isinstance(detail, str):
+                    message = detail
+            return {
+                "response": None,
+                "error": {"status_code": response.status_code, "message": message},
+            }
+        return {
+            "response": response.json(),
+            "response_headers": dict(response.headers.items()),
+            "error": None,
+        }
+
     async def _handle_status_request(self, web_request: WebRequest) -> Dict[str, Any]:
         pending: List[Dict[str, Any]] = [
             {
@@ -1360,7 +1511,7 @@ class FilaManManager:
         ]
         return {
             "filaman_connected": self.api_connected,
-            "spoolman_connected": self.api_connected,
+            "spoolman_connected": self.spoolman_connected,
             "pending_reports": pending,
             "pending_reports_count": len(pending),
             "spool_id": self.spool_id,
@@ -1371,16 +1522,16 @@ class FilaManManager:
             "filament_sensors": self.filament_sensors,
             "filament_detect_state": self._filament_detect_state,
             "last_error": self._last_error,
+            "spoolman_error": self._spoolman_error,
             "last_success_at": self._last_success_at,
         }
 
     def _send_status_notification(self) -> None:
         payload = {
             "filaman_connected": self.api_connected,
-            "spoolman_connected": self.api_connected,
+            "spoolman_connected": self.spoolman_connected,
         }
         self.server.send_event("filaman:filaman_status_changed", payload)
-        self.server.send_event("spoolman:spoolman_status_changed", payload)
 
     async def close(self) -> None:
         if self.is_closing:
