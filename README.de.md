@@ -83,6 +83,12 @@ Clients zulassen. Der API-Schlüssel wird nur für die native FilaMan-API verwen
 Weitere Details und Grenzen stehen in der
 [englischen Dokumentation](README.md#native-spoolman-clients).
 
+Bei unabhängigen Toolheads werden die `spool_id`-Variablen von `gcode_macro T0`,
+`gcode_macro T1` usw. mit den Extruder-Zuweisungen synchronisiert. Im FilaMan-
+Treiber `toolhead_only` und `slot_count: 1` verwenden; die echten Extruder werden
+unabhängig davon erkannt. Die Slot-Sensor-Felder bleiben leer. Treiber 0.2.6
+meldet auch die Toolhead-Gruppe, damit FilaMan deren Karten aktiv hält.
+
 ## Konfiguration
 
 Diesen Abschnitt in die `moonraker.conf` eintragen:

@@ -138,6 +138,14 @@ class FilaManManager:
         # Populated once klippy is ready; empty until then, in which case
         # extruder validation is skipped rather than rejecting everything.
         self._known_extruders: set = set()
+        self._tool_macro_extruders: Dict[str, str] = {}
+        self._tool_macro_spools: Dict[str, Optional[int]] = {}
+        self._pending_tool_spools: Dict[str, Optional[int]] = {}
+        self._tool_spool_errors: Dict[str, str] = {}
+        self._tool_sync_task: Optional[asyncio.Task] = None
+        self._tool_spools_ready: bool = False
+        self._has_save_variables: bool = False
+        self._tool_write_ack: Optional[Tuple[str, Optional[int], asyncio.Event]] = None
 
         # Klipper object name ("filament_switch_sensor e0_filament") -> extruder name
         self.filament_sensors: Dict[str, str] = {}
@@ -455,6 +463,7 @@ class FilaManManager:
 
     async def _handle_klippy_ready(self) -> None:
         # Klippy may reconnect at any time, so rebuild the printer state from scratch.
+        await self._stop_tool_sync()
         self._cancel_runout_timers()
         self._cancel_repush_timer()
         self.filament_sensors = {}
@@ -472,12 +481,14 @@ class FilaManManager:
             name for name in objects_list
             if name == "extruder" or re.match(r"^extruder\d+$", name)
         }
+        await self._discover_tool_macros(objects_list)
         if self.track_filament_sensors:
             self._discover_filament_sensors(objects_list)
 
         objects: Dict[str, Optional[List[str]]] = {
             "toolhead": ["position", "extruder"]
         }
+        objects.update({name: ["spool_id"] for name in self._tool_macro_extruders})
         for obj_name in self.filament_sensors:
             objects[obj_name] = ["filament_detected"]
         if self._has_filament_detect:
@@ -517,6 +528,15 @@ class FilaManManager:
             logging.info(
                 f"Migrated legacy spool_id {self.spool_id} to extruder {self._current_extruder}"
             )
+
+        # Only macros that actually expose spool_id participate. A generic Tn
+        # tool-change macro without that variable must never receive a write.
+        self._tool_macro_extruders = {
+            name: extruder for name, extruder in self._tool_macro_extruders.items()
+            if "spool_id" in result.get(name, {})
+        }
+        self._tool_spools_ready = True
+        self._apply_tool_spools(result, initial=True)
 
         # Evaluated last: releasing a spool needs both the restored assignments
         # and _last_epos, and the re-push must see the cleaned up state. The
@@ -570,12 +590,147 @@ class FilaManManager:
                 # until epos climbs back past the pre-reset high-water mark.
                 self._highest_epos = epos
 
+        self._apply_tool_spools(status)
         requested = self._record_filament_detect_state(status)
         self._apply_sensor_states(status)
         self._apply_filament_exist(status)
         self._reclaim_cleared_filament_fields(status)
         for channel in requested:
             self._handle_filament_request(channel)
+
+    async def _discover_tool_macros(self, objects: List[str]) -> None:
+        self._has_save_variables = "save_variables" in objects
+        tools = {name.casefold(): name for name in objects if name.startswith("tool ")}
+        macros = [name for name in objects if re.fullmatch(r"gcode_macro T\d+", name, re.I)]
+        explicit = {tools[f"tool {name.split()[-1]}".casefold()] for name in macros
+                    if f"tool {name.split()[-1]}".casefold() in tools}
+        query: Dict[str, Optional[List[str]]] = {name: ["extruder"] for name in explicit}
+        # Klipper returns null for explicitly requested fields that do not
+        # exist. Query the complete macro once to distinguish an absent
+        # variable from an existing spool_id whose value is None.
+        query.update({name: None for name in macros})
+        states = await self.klippy_apis.query_objects(query) if query else {}
+        spool_macros = [name for name in macros if "spool_id" in states.get(name, {})]
+        numbered_fallback = len(self._known_extruders) > 1 and len(spool_macros) <= len(self._known_extruders)
+        candidates: Dict[str, str] = {}
+        for name in spool_macros:
+            tool_name = name.split()[-1]
+            obj = tools.get(f"tool {tool_name}".casefold())
+            if obj is not None:
+                extruder = states.get(obj, {}).get("extruder")
+            elif numbered_fallback:
+                number = int(tool_name[1:])
+                extruder = "extruder" if number == 0 else f"extruder{number}"
+            else:
+                continue
+            if extruder in self._known_extruders:
+                candidates[name] = extruder
+        # Multiple macros for one extruder cannot identify independent toolhead
+        # assignments (e.g. MMU tools). Do not guess which one owns the spool.
+        self._tool_macro_extruders = {
+            name: extruder for name, extruder in candidates.items()
+            if list(candidates.values()).count(extruder) == 1
+        }
+
+    def _parse_tool_spool(self, value: Any) -> Any:
+        if value is None or value == "None":
+            return None
+        if isinstance(value, bool):
+            return _UNSET
+        if isinstance(value, int):
+            return value if value > 0 else None
+        if isinstance(value, str) and re.fullmatch(r"-?\d+", value):
+            return int(value) if int(value) > 0 else None
+        return _UNSET
+
+    def _apply_tool_spools(self, status: Dict[str, Any], initial: bool = False) -> None:
+        if not self._tool_spools_ready:
+            return
+        for macro, extruder in self._tool_macro_extruders.items():
+            data = status.get(macro, {})
+            if "spool_id" not in data:
+                continue
+            spool_id = self._parse_tool_spool(data["spool_id"])
+            if spool_id is _UNSET:
+                continue
+            self._tool_macro_spools[macro] = spool_id
+            ack = self._tool_write_ack
+            if ack is not None and ack[:2] == (macro, spool_id):
+                ack[2].set()
+            if macro in self._pending_tool_spools:
+                continue
+            # Macro variables commonly reset to None on a Klipper restart.
+            # Restore the saved assignment in that case; an explicit positive
+            # macro value seeds the map, and subsequent clears are authoritative.
+            saved = self.extruder_spools.get(extruder)
+            if initial and spool_id is None and saved is not None:
+                self._queue_tool_spool(extruder, saved)
+            elif saved != spool_id or (extruder == self._current_extruder and self.spool_id != spool_id):
+                self.set_extruder_spool(extruder, spool_id, sync_tool=False)
+
+    def _queue_tool_spool(self, extruder: str, spool_id: Optional[int]) -> None:
+        if self.is_closing or not self._tool_spools_ready:
+            return
+        for macro, target in self._tool_macro_extruders.items():
+            if target != extruder:
+                continue
+            if (macro not in self._pending_tool_spools and macro not in self._tool_spool_errors
+                    and self._tool_macro_spools.get(macro, _UNSET) == spool_id):
+                continue
+            self._pending_tool_spools[macro] = spool_id
+        if self._pending_tool_spools and (self._tool_sync_task is None or self._tool_sync_task.done()):
+            self._tool_sync_task = self.eventloop.create_task(self._sync_tool_spools())
+
+    async def _sync_tool_spools(self) -> None:
+        while self._pending_tool_spools and not self.is_closing:
+            macro = next(iter(self._pending_tool_spools))
+            spool_id = self._pending_tool_spools[macro]
+            ack = asyncio.Event()
+            self._tool_write_ack = (macro, spool_id, ack)
+            succeeded = False
+            try:
+                tool = macro.split()[-1]
+                command = f"SET_GCODE_VARIABLE MACRO={tool} VARIABLE=spool_id VALUE={spool_id}"
+                if self._has_save_variables:
+                    command += f"\nSAVE_VARIABLE VARIABLE={tool.lower()}__spool_id VALUE={spool_id}"
+                await self.klippy_apis.run_gcode(command)
+                try:
+                    await asyncio.wait_for(ack.wait(), 1.0)
+                except asyncio.TimeoutError:
+                    state = await self.klippy_apis.query_objects({macro: ["spool_id"]})
+                    self._apply_tool_spools(state)
+                    if not ack.is_set():
+                        raise self.server.error(f"Klipper did not confirm the spool ID for {tool}")
+                self._tool_spool_errors.pop(macro, None)
+                succeeded = True
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self._tool_spool_errors[macro] = str(exc)
+                logging.warning("FilaMan tool spool update failed for %s: %s", macro, exc)
+            finally:
+                self._tool_write_ack = None
+            if self._pending_tool_spools.get(macro, _UNSET) == spool_id:
+                self._pending_tool_spools.pop(macro)
+                # A frontend edit can arrive while our command is completing.
+                # Reconcile the last observed value after releasing our write.
+                if succeeded:
+                    self._apply_tool_spools({macro: {"spool_id": self._tool_macro_spools[macro]}})
+
+    async def _stop_tool_sync(self) -> None:
+        self._tool_spools_ready = False
+        self._has_save_variables = False
+        if self._tool_sync_task is not None:
+            if not self._tool_sync_task.done():
+                self._tool_sync_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._tool_sync_task
+        self._tool_sync_task = None
+        self._tool_write_ack = None
+        self._pending_tool_spools.clear()
+        self._tool_macro_spools.clear()
+        self._tool_macro_extruders.clear()
+        self._tool_spool_errors.clear()
 
     # ------------------------------------------------------------------ #
     # Filament runout sensors: detect a toolhead running empty            #
@@ -915,7 +1070,7 @@ class FilaManManager:
             request_timeout=request_timeout,
         )
 
-    def set_extruder_spool(self, extruder: str, spool_id: Optional[int]) -> None:
+    def set_extruder_spool(self, extruder: str, spool_id: Optional[int], sync_tool: bool = True) -> None:
         """Assign a spool to a specific extruder."""
         if not isinstance(spool_id, int) and spool_id is not None:
             raise self.server.error("spool_id must be an integer or None")
@@ -926,6 +1081,9 @@ class FilaManManager:
 
         if self._known_extruders and extruder not in self._known_extruders:
             raise self.server.error(f"Unknown extruder: {extruder}")
+
+        if sync_tool:
+            self._queue_tool_spool(extruder, spool_id)
 
         old_id = self.extruder_spools.get(extruder)
         if old_id == spool_id and (extruder != self._current_extruder or self.spool_id == spool_id):
@@ -1520,6 +1678,8 @@ class FilaManManager:
             "sensor_present": self._sensor_present,
             "printer_present": self._printer_present,
             "filament_sensors": self.filament_sensors,
+            "tool_macro_extruders": self._tool_macro_extruders,
+            "tool_spool_errors": self._tool_spool_errors,
             "filament_detect_state": self._filament_detect_state,
             "last_error": self._last_error,
             "spoolman_error": self._spoolman_error,
@@ -1537,6 +1697,7 @@ class FilaManManager:
         if self.is_closing:
             return
         self.is_closing = True
+        await self._stop_tool_sync()
         self.report_timer.stop()
         self._cancel_spool_check_task()
         self._cancel_runout_timers()

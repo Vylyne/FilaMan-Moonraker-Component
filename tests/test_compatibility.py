@@ -207,6 +207,39 @@ class Request:
         return self.request_type
 
 
+class Klippy:
+    def __init__(self, manager, states):
+        self.manager, self.states = manager, states
+        self.commands, self.subscriptions, self.queries = [], [], []
+        self.emit_updates = True
+
+    async def get_object_list(self, default=None):
+        return list(self.states)
+
+    async def query_objects(self, objects):
+        self.queries.append(objects)
+        return {name: (copy.deepcopy(self.states[name]) if fields is None else
+                       {field: copy.deepcopy(self.states[name].get(field)) for field in fields})
+                for name, fields in objects.items()}
+
+    async def subscribe_objects(self, objects, callback, default):
+        self.subscriptions.append(objects)
+        return await self.query_objects(objects)
+
+    async def run_gcode(self, command):
+        self.commands.append(command)
+        for line in command.splitlines():
+            parts = dict(part.split('=', 1) for part in line.split()[1:])
+            value = None if parts['VALUE'] == 'None' else int(parts['VALUE'])
+            if line.startswith('SAVE_VARIABLE '):
+                self.states['save_variables']['variables'][parts['VARIABLE']] = value
+            else:
+                macro = 'gcode_macro ' + parts['MACRO']
+                self.states[macro]['spool_id'] = value
+                if self.emit_updates:
+                    self.manager._handle_status_update({macro: {'spool_id': value}}, 0)
+
+
 class CompatibilityTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.server = Server()
@@ -456,6 +489,170 @@ class CompatibilityTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.server.http.calls[1]['url'].endswith('/api/v1/spools/42/consumptions'))
         self.assertLess(self.server.http.calls[1]['body']['delta_weight_g'], 0)
         self.assertFalse(self.manager.pending_reports)
+
+    async def tool_printer(self, extra=None):
+        states = {
+            'extruder': {}, 'extruder1': {},
+            'toolhead': {'extruder': 'extruder', 'position': [0, 0, 0, 0]},
+            'tool T0': {'extruder': 'extruder'},
+            'tool T1': {'extruder': 'extruder1'},
+            'gcode_macro T0': {'spool_id': 10},
+            'gcode_macro T1': {'spool_id': 11},
+        }
+        if extra:
+            states.update(extra)
+        klippy = Klippy(self.manager, states)
+        self.manager.klippy_apis = klippy
+        self.manager.repush_on_startup = False
+        self.manager._check_spool_deleted = AsyncMock()
+        await self.manager._handle_klippy_ready()
+        return klippy
+
+    async def test_tool_macro_startup_imports_each_extruder(self):
+        klippy = await self.tool_printer()
+        self.assertEqual(self.manager.extruder_spools, {'extruder': 10, 'extruder1': 11})
+        self.assertEqual(self.manager.spool_id, 10)
+        self.assertEqual(klippy.subscriptions[0]['gcode_macro T1'], ['spool_id'])
+        self.assertFalse(klippy.commands)
+
+    async def test_frontend_tool_edit_and_clear_update_filaman_without_echo(self):
+        klippy = await self.tool_printer()
+        self.manager._handle_status_update({'gcode_macro T1': {'spool_id': 19}}, 0)
+        self.assertEqual(self.manager.extruder_spools['extruder1'], 19)
+        self.assertEqual(self.manager.spool_id, 10)
+        self.manager._handle_status_update({'gcode_macro T1': {'spool_id': None}}, 0)
+        self.assertIsNone(self.manager.extruder_spools['extruder1'])
+        self.assertFalse(klippy.commands)
+
+    async def test_native_assignment_updates_macro_once(self):
+        klippy = await self.tool_printer()
+        self.manager.set_extruder_spool('extruder1', 21)
+        await self.manager._tool_sync_task
+        self.assertEqual(klippy.commands, ['SET_GCODE_VARIABLE MACRO=T1 VARIABLE=spool_id VALUE=21'])
+        self.assertEqual(self.manager.extruder_spools['extruder1'], 21)
+        self.assertFalse(self.manager._pending_tool_spools)
+        self.assertFalse(self.manager._tool_spool_errors)
+
+    async def test_klipper_restart_restores_saved_spool_into_unset_macro(self):
+        self.manager.extruder_spools = {'extruder': 10, 'extruder1': 22}
+        klippy = await self.tool_printer({'gcode_macro T1': {'spool_id': None}})
+        await self.manager._tool_sync_task
+        self.assertEqual(self.manager.extruder_spools['extruder1'], 22)
+        self.assertEqual(klippy.states['gcode_macro T1']['spool_id'], 22)
+
+    async def test_tool_object_mapping_overrides_macro_number(self):
+        await self.tool_printer({'tool T7': {'extruder': 'extruder1'},
+                                 'gcode_macro T7': {'spool_id': 70}})
+        # T1 and T7 both claim extruder1; neither is a safe source.
+        self.assertNotIn('extruder1', self.manager.extruder_spools)
+        self.manager.klippy_apis.states.pop('gcode_macro T1')
+        await self.manager._handle_klippy_ready()
+        self.assertEqual(self.manager.extruder_spools['extruder1'], 70)
+        self.assertEqual(self.manager._tool_macro_extruders['gcode_macro T7'], 'extruder1')
+
+    async def test_numbered_macro_fallback_without_tool_objects(self):
+        klippy = await self.tool_printer()
+        klippy.states.pop('tool T0')
+        klippy.states.pop('tool T1')
+        await self.manager._handle_klippy_ready()
+        self.assertEqual(self.manager._tool_macro_extruders, {
+            'gcode_macro T0': 'extruder', 'gcode_macro T1': 'extruder1'
+        })
+
+    async def test_macro_without_spool_variable_is_not_written(self):
+        klippy = await self.tool_printer({'gcode_macro T1': {'active': 1}})
+        self.manager.set_extruder_spool('extruder1', 20)
+        self.assertNotIn('gcode_macro T1', self.manager._tool_macro_extruders)
+        self.assertIsNone(klippy.queries[0]['gcode_macro T1'])
+        self.assertIsNone(self.manager._tool_sync_task)
+        self.assertFalse(klippy.commands)
+
+    async def test_mmu_macros_are_not_mapped_as_independent_extruders(self):
+        klippy = await self.tool_printer()
+        for name in ['tool T0', 'tool T1', 'extruder1']:
+            klippy.states.pop(name)
+        await self.manager._handle_klippy_ready()
+        self.assertFalse(self.manager._tool_macro_extruders)
+
+    async def test_excess_macros_disable_numbered_mapping(self):
+        klippy = await self.tool_printer({'gcode_macro T2': {'spool_id': 12}})
+        klippy.states.pop('tool T0')
+        klippy.states.pop('tool T1')
+        await self.manager._handle_klippy_ready()
+        self.assertFalse(self.manager._tool_macro_extruders)
+
+    async def test_bad_macro_values_do_not_clear_assignments(self):
+        await self.tool_printer()
+        for value in [True, False, 1.5, 'garbage', [], {}]:
+            self.manager._handle_status_update({'gcode_macro T1': {'spool_id': value}}, 0)
+            self.assertEqual(self.manager.extruder_spools['extruder1'], 11)
+
+    async def test_tool_change_selects_imported_spool(self):
+        await self.tool_printer()
+        self.manager._handle_status_update({'toolhead': {'extruder': 'extruder1'}}, 0)
+        self.assertEqual(self.manager.spool_id, 11)
+        self.assertEqual(self.server.db.data['spoolman.spool_id'], 11)
+
+    async def test_rapid_native_writes_ignore_old_command_echo(self):
+        klippy = await self.tool_printer()
+        entered, release = asyncio.Event(), asyncio.Event()
+        original = klippy.run_gcode
+        async def delayed(command):
+            if not entered.is_set():
+                entered.set()
+                await release.wait()
+            await original(command)
+        klippy.run_gcode = delayed
+        self.manager.set_extruder_spool('extruder1', 20)
+        await entered.wait()
+        self.manager.set_extruder_spool('extruder1', 21)
+        release.set()
+        await self.manager._tool_sync_task
+        self.assertEqual(self.manager.extruder_spools['extruder1'], 21)
+        self.assertEqual(klippy.states['gcode_macro T1']['spool_id'], 21)
+        self.assertEqual(len(klippy.commands), 2)
+
+    async def test_frontend_edit_during_write_is_reconciled(self):
+        klippy = await self.tool_printer()
+        original = klippy.run_gcode
+        async def edited(command):
+            await original(command)
+            self.manager._handle_status_update({'gcode_macro T1': {'spool_id': 30}}, 0)
+        klippy.run_gcode = edited
+        self.manager.set_extruder_spool('extruder1', 20)
+        await self.manager._tool_sync_task
+        self.assertEqual(self.manager.extruder_spools['extruder1'], 30)
+
+    async def test_failed_write_keeps_assignment_and_can_retry_same_id(self):
+        klippy = await self.tool_printer()
+        original = klippy.run_gcode
+        klippy.run_gcode = AsyncMock(side_effect=ServerError('Klipper disconnected'))
+        self.manager.set_extruder_spool('extruder1', 20)
+        await self.manager._tool_sync_task
+        self.assertEqual(self.manager.extruder_spools['extruder1'], 20)
+        self.assertIn('gcode_macro T1', self.manager._tool_spool_errors)
+        klippy.run_gcode = original
+        self.manager.set_extruder_spool('extruder1', 20)
+        await self.manager._tool_sync_task
+        self.assertEqual(klippy.states['gcode_macro T1']['spool_id'], 20)
+        self.assertFalse(self.manager._tool_spool_errors)
+
+    async def test_missing_echo_is_confirmed_by_query(self):
+        klippy = await self.tool_printer()
+        klippy.emit_updates = False
+        self.manager.set_extruder_spool('extruder1', 20)
+        await self.manager._tool_sync_task
+        self.assertEqual(self.manager._tool_macro_spools['gcode_macro T1'], 20)
+        self.assertFalse(self.manager._tool_spool_errors)
+
+    async def test_native_tool_assignment_updates_existing_saved_variable(self):
+        klippy = await self.tool_printer({'save_variables': {'variables': {'t1__spool_id': 11}}})
+        self.manager.set_extruder_spool('extruder1', 20)
+        await self.manager._tool_sync_task
+        self.assertEqual(klippy.states['save_variables']['variables']['t1__spool_id'], 20)
+        self.manager.set_extruder_spool('extruder1', None)
+        await self.manager._tool_sync_task
+        self.assertIsNone(klippy.states['save_variables']['variables']['t1__spool_id'])
 
 
 if __name__ == '__main__':

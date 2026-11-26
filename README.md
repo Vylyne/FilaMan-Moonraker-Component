@@ -24,6 +24,7 @@ Native Moonraker component for FilaMan.
 - [x] Watches Klipper filament sensors and releases the spool when a toolhead runs empty
 - [x] Exposes Spoolman endpoints, notifications, discovery, and history for native clients
 - [x] Preserves FilaMan HTTP API access and Moonraker WebSocket notifications
+- [x] Synchronizes per-tool `Tn.spool_id` macro variables with extruder assignments
 
 ## TODO
 
@@ -62,9 +63,40 @@ Moonraker; it is not sent to the Spoolman compatibility API.
 FilaMan-to-Moonraker requests continue to use `/server/filaman/*` and Moonraker's
 WebSocket JSON-RPC API. Assignments and consumption tracking are shared with the
 Spoolman endpoints. Ordinary Spoolman assignment requests target the active
-extruder; FilaMan's explicit `extruder` parameter remains available. Frontend
-multi-tool assignments stored independently in a frontend database are not
-automatically imported as FilaMan extruder assignments.
+extruder; FilaMan's explicit `extruder` parameter remains available.
+
+For independent tools, the component subscribes to `gcode_macro T0.spool_id`,
+`gcode_macro T1.spool_id`, etc. Mainsail tool selections and equivalent macro
+updates are imported into `extruder_spools`, including tools that are not active.
+Assignments through either API update the matching macro, without selecting a
+tool or moving it. When `[save_variables]` exists, the component also updates
+Mainsail's `tN__spool_id` saved variable so an old saved value cannot undo a new
+FilaMan assignment at the next restart. Frontend `lane_data` metadata is left
+to the frontend.
+
+Mapping uses the `extruder` reported by `tool Tn` when available, otherwise the
+usual T0 → `extruder`, TN → `extruderN` convention on multi-extruder printers
+whose numbered spool macros fit the available extruders. Macros without `spool_id`,
+unknown extruders, and ambiguous mappings are skipped. Positive macro values
+are imported on startup; an unset macro is restored from a persisted FilaMan
+assignment. Later macro clears clear the assignment as well. Status exposes
+`tool_macro_extruders` and `tool_spool_errors` for diagnosis.
+
+On FilaMan's Moonraker driver, use `toolhead_only`, `slot_count: 1`, empty
+`slot_targets`, and empty slot-sensor overrides for an independent toolchanger.
+The real extruders are discovered separately; `slot_count` above one creates
+fallback virtual trays, not additional tools. Driver 0.2.6 also reports the
+toolhead group in `ams_units` so FilaMan keeps those cards active.
+
+For software-only live tests on `kinematics: none`,
+`tests/fixtures/filaman_virtual_tools.py` adds an `extruder1` status object with
+no pins, heaters, or motion queue. Its matching `.cfg` defines T0/T1 spool
+variables without tool-selection commands. Install the module in Klipper's
+`klippy/extras`, include the configuration, and restart Klipper and Moonraker.
+Run `scripts/tool_sync_smoke_test.py` in Moonraker's Python environment to test
+both directions and restart recovery using temporary spools. The test sends
+variable updates and a Klipper restart, restores assignments, and removes the
+temporary spools. It rejects printers outside that explicit virtual fixture.
 
 `GET /server/filaman/status` exposes `filaman_connected` and `spoolman_connected`
 separately. If native FilaMan access works but its compatibility API is missing or
